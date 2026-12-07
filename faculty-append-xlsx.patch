@@ -1,0 +1,276 @@
+diff --git a/src/core/leads-xlsx.ts b/src/core/leads-xlsx.ts
+index e377d58..0eba967 100644
+--- a/src/core/leads-xlsx.ts
++++ b/src/core/leads-xlsx.ts
+@@ -1,43 +1,138 @@
++import { existsSync } from "node:fs";
++import { mkdir, rename, rm } from "node:fs/promises";
++import { dirname, resolve } from "node:path";
+ import ExcelJS from "exceljs";
+ import { guessCollege } from "./college.js";
+ import type { RunReport } from "./pipeline.js";
+ 
+-/**
+- * A plain lead list from a verify report: one row per person found, with the subject they were found for.
+- * People with no usable email are kept, with the reason in the last column. Nothing is drafted or sent.
+- */
+-export async function writeLeadsXlsx(report: RunReport, path: string): Promise<number> {
++type Row = Record<(typeof COLUMNS)[number]["key"], string>;
++
++const COLUMNS = [
++  { header: "Subject", key: "subject", width: 28 },
++  { header: "Name", key: "name", width: 26 },
++  { header: "Title", key: "title", width: 40 },
++  { header: "University", key: "org", width: 36 },
++  { header: "College / School", key: "college", width: 44 },
++  { header: "College source", key: "collegeSource", width: 32 },
++  { header: "Location", key: "location", width: 24 },
++  { header: "Email", key: "email", width: 34 },
++  { header: "LinkedIn", key: "linkedin", width: 44 },
++  { header: "Email check", key: "check", width: 26 },
++  { header: "Found on", key: "foundOn", width: 12 },
++] as const;
++
++/** Same person whatever the link style: lower case, no query, no trailing slash, any LinkedIn host. */
++export function profileKey(url: string): string {
++  return url.trim().toLowerCase().replace(/[?#].*$/, "").replace(/\/+$/, "").replace(/^https?:\/\/[a-z.]*linkedin\.com/, "linkedin.com");
++}
++function rowKey(r: Row): string {
++  return r.linkedin ? profileKey(r.linkedin) : `${r.name}|${r.org}`.toLowerCase();
++}
++
++function cellText(v: ExcelJS.CellValue): string {
++  if (v == null) return "";
++  if (typeof v === "object") {
++    if ("text" in v && typeof v.text === "string") return v.text.trim(); // hyperlink
++    if ("hyperlink" in v && typeof v.hyperlink === "string") return v.hyperlink.trim();
++    if ("result" in v) return String(v.result ?? "").trim(); // formula
++    if ("richText" in v && Array.isArray(v.richText)) return v.richText.map((t) => t.text).join("").trim();
++    if (v instanceof Date) return v.toISOString().slice(0, 10);
++  }
++  return String(v).trim();
++}
++
++/** Reads the people in a list made before (.xlsx or .csv, any of our column layouts; missing columns stay empty). */
++export async function readLeadRows(path: string): Promise<Row[]> {
++  const wb = new ExcelJS.Workbook();
++  const ws = /\.csv$/i.test(path) ? await wb.csv.readFile(path) : (await wb.xlsx.readFile(path), wb.worksheets[0]);
++  if (!ws) return [];
++  const head = (ws.getRow(1).values as unknown[]).map((v) => String(v ?? "").trim().toLowerCase());
++  const at = (...names: string[]) => head.findIndex((h) => names.includes(h));
++  const idx = {
++    subject: at("subject"), name: at("name"), title: at("title"), org: at("university", "company", "organization"),
++    college: at("college / school", "college"), collegeSource: at("college source"), location: at("location"),
++    email: at("email"), linkedin: at("linkedin", "linkedin url", "linkedin_url"), check: at("email check"), foundOn: at("found on"),
++  };
++  const first = at("first name", "first_name"), last = at("last name", "last_name");
++  const rows: Row[] = [];
++  ws.eachRow((row, n) => {
++    if (n === 1) return;
++    const get = (i: number) => (i > 0 ? cellText(row.getCell(i).value) : "");
++    const r = Object.fromEntries(Object.entries(idx).map(([k, i]) => [k, get(i)])) as Row;
++    if (!r.name) r.name = `${get(first)} ${get(last)}`.trim();
++    if (!r.name && !r.linkedin && !r.email) return;
++    if (!r.college) { const g = guessCollege(r.org, r.title, r.subject); r.org = g.university; r.college = g.college; r.collegeSource = g.source; }
++    rows.push(r);
++  });
++  return rows;
++}
++
++/** Writes the rows to path through a temporary file, so a failed write never damages the list that is there. */
++async function saveRows(rows: Row[], path: string): Promise<void> {
++  rows.sort((a, b) => a.subject.localeCompare(b.subject) || a.org.localeCompare(b.org) || a.name.localeCompare(b.name));
+   const wb = new ExcelJS.Workbook();
+   const ws = wb.addWorksheet("Leads");
+-  ws.columns = [
+-    { header: "Subject", key: "subject", width: 28 },
+-    { header: "Name", key: "name", width: 26 },
+-    { header: "Title", key: "title", width: 40 },
+-    { header: "University", key: "org", width: 36 },
+-    { header: "College / School", key: "college", width: 44 },
+-    { header: "College source", key: "collegeSource", width: 32 },
+-    { header: "Location", key: "location", width: 24 },
+-    { header: "Email", key: "email", width: 34 },
+-    { header: "LinkedIn", key: "linkedin", width: 44 },
+-    { header: "Email check", key: "check", width: 26 },
+-  ];
++  ws.columns = COLUMNS.map((c) => ({ ...c }));
+   ws.getRow(1).font = { bold: true };
+   ws.views = [{ state: "frozen", ySplit: 1 }];
+-  const rows = [
++  for (const r of rows) ws.addRow(r);
++  ws.autoFilter = { from: "A1", to: "K1" };
++  const tmp = `${path}.tmp-${process.pid}.xlsx`;
++  await wb.xlsx.writeFile(tmp);
++  try {
++    await rename(tmp, path);
++  } catch (e) {
++    await rm(tmp, { force: true });
++    const code = (e as NodeJS.ErrnoException).code;
++    if (code === "EBUSY" || code === "EPERM" || code === "EACCES") throw new Error(`${path} is open in another program (Excel?). Close it and run again.`);
++    throw e;
++  }
++}
++
++/**
++ * The people from a verify report, added to the Excel list at path. When the file is already there, its people
++ * are kept and only people not in it yet are added (same LinkedIn link = same person), each with today's date in
++ * "Found on". Nothing is drafted or sent. Returns how many were added and how many the file holds now.
++ */
++export async function writeLeadsXlsx(report: RunReport, path: string): Promise<{ added: number; total: number }> {
++  const today = new Date().toISOString().slice(0, 10);
++  const rows = existsSync(path) ? await readLeadRows(path) : [];
++  const keys = new Set(rows.map(rowKey));
++  const found = [
+     ...report.passed.map((l) => ({ l, check: "passed" })),
+     ...report.quarantined.map((q) => ({ l: q.lead, check: q.result.failure_reason === "MISSING_EMAIL" ? "no email found" : `held back: ${q.result.failure_reason ?? "unknown"}` })),
+-  ].sort((a, b) => (a.l.subject ?? "").localeCompare(b.l.subject ?? "") || a.l.company_name.localeCompare(b.l.company_name));
+-  for (const { l, check } of rows) {
++  ];
++  let added = 0;
++  for (const { l, check } of found) {
+     const c = guessCollege(l.company_name, l.title, l.subject ?? "");
+-    ws.addRow({
++    const r: Row = {
+       subject: l.subject ?? "", name: `${l.first_name} ${l.last_name}`.trim(), title: l.title, org: c.university,
+       college: c.college, collegeSource: c.source,
+-      location: l.location, email: l.email ?? "", linkedin: l.linkedin_url ?? "", check,
+-    });
++      location: l.location, email: l.email ?? "", linkedin: l.linkedin_url ?? "", check, foundOn: today,
++    };
++    if (keys.has(rowKey(r))) continue;
++    keys.add(rowKey(r)); rows.push(r); added += 1;
++  }
++  await mkdir(dirname(resolve(path)), { recursive: true });
++  await saveRows(rows, path);
++  return { added, total: rows.length };
++}
++
++/** Puts the people of several lists made before into one list (adds to it when it exists), one row per person. */
++export async function mergeLeadFiles(out: string, files: string[]): Promise<{ added: number; total: number }> {
++  const rows = existsSync(out) ? await readLeadRows(out) : [];
++  const keys = new Set(rows.map(rowKey));
++  let added = 0;
++  for (const f of files) {
++    if (resolve(f) === resolve(out)) continue;
++    for (const r of await readLeadRows(f)) {
++      if (keys.has(rowKey(r))) continue;
++      keys.add(rowKey(r)); rows.push(r); added += 1;
++    }
+   }
+-  ws.autoFilter = { from: "A1", to: "J1" };
+-  await wb.xlsx.writeFile(path);
+-  return rows.length;
++  await mkdir(dirname(resolve(out)), { recursive: true });
++  await saveRows(rows, out);
++  return { added, total: rows.length };
+ }
+ 
+ /**
+diff --git a/src/main.ts b/src/main.ts
+index 07216bc..06426db 100644
+--- a/src/main.ts
++++ b/src/main.ts
+@@ -1,7 +1,7 @@
+ ﻿
+ import "dotenv/config";
+ import { addSeenFromFiles, loadMemory, saveSeen } from "./core/seen-profiles.js";
+-import { addCollegeToFile, writeLeadsXlsx } from "./core/leads-xlsx.js";
++import { addCollegeToFile, mergeLeadFiles, writeLeadsXlsx } from "./core/leads-xlsx.js";
+ import { Command, Option } from "commander";
+ import { defaultSheetsGateway, loadCampaign } from "./config/load.js";
+ import { fileCampaignStore, sheetCampaignStore, type CampaignSummary } from "./config/store.js";
+@@ -191,6 +191,16 @@ program
+     }
+   });
+ 
++program
++  .command("merge-xlsx")
++  .description("Put the people of lists made before (.xlsx or .csv) into one Excel list, one row per person")
++  .argument("<out>", "the one list (added to when it exists)")
++  .argument("<files...>", "the lists to copy people from")
++  .action(async (out: string, files: string[]) => {
++    const r = await mergeLeadFiles(out, files);
++    console.log(`${out}: ${r.added} people added, ${r.total} in the file now.`);
++  });
++
+ program
+   .command("verify")
+   .description("Source leads (CSV or search) and run them through all 5 gates")
+@@ -203,7 +213,7 @@ program
+   .option("-o, --out <dir>", "folder for the JSON report", "out")
+   .option("--skip-optout-sync", "do not read opt-outs from the Google Sheet first", false)
+   .option("--by-subject", "search each Keyword (subject) in each state, and record the subject on every lead", false)
+-  .option("--xlsx <file>", "also write the people found to this Excel file (Subject, Name, Title, University, Email ...)")
++  .option("--xlsx <file>", "add the people found to this Excel file (made when missing; people already in it are not added again)")
+   .option("--include-seen", "do not skip people an earlier verify of this campaign already found", false)
+   .option("--seen-from <files...>", "Excel or CSV lists made earlier (with a LinkedIn column): those people are skipped too")
+   .action(
+@@ -253,8 +263,8 @@ program
+         if (o.xlsx) {
+           // The Excel file is written before the people are remembered: if it cannot be written (open in Excel),
+           // nobody is marked as found, and the next run finds them again.
+-          const n = await writeLeadsXlsx(report, o.xlsx);
+-          console.log(`Excel saved: ${o.xlsx} (${n} people)`);
++          const x = await writeLeadsXlsx(report, o.xlsx);
++          console.log(`Excel saved: ${o.xlsx} (${x.added} new people added, ${x.total} in the file now)`);
+         }
+         const remembered = await saveSeen(o.out, cfg.campaign_name, seen, report, memory.queries);
+         const skippedSeen = report.skipped.filter((s) => s.reason === "FOUND_IN_EARLIER_RUN").length;
+diff --git a/tests/unit/by-subject.test.ts b/tests/unit/by-subject.test.ts
+index 870cfe2..9d35d92 100644
+--- a/tests/unit/by-subject.test.ts
++++ b/tests/unit/by-subject.test.ts
+@@ -1,10 +1,10 @@
+-import { mkdtempSync } from "node:fs";
++import { mkdtempSync, writeFileSync } from "node:fs";
+ import { tmpdir } from "node:os";
+ import { join } from "node:path";
+ import ExcelJS from "exceljs";
+ import { describe, expect, it } from "vitest";
+ import { CampaignConfig } from "../../src/config/schema.js";
+-import { writeLeadsXlsx } from "../../src/core/leads-xlsx.js";
++import { mergeLeadFiles, readLeadRows, writeLeadsXlsx } from "../../src/core/leads-xlsx.js";
+ import type { RunReport } from "../../src/core/pipeline.js";
+ import { noEmailFinder } from "../../src/core/sources/email-finder.js";
+ import { buildSubjectQueries, sourceFromSearch } from "../../src/core/sources/xray.js";
+@@ -83,12 +83,37 @@ describe("lead list Excel", () => {
+       quarantined: [{ lead: lead("bob", "Supply Chain Management"), result: { passed: false, failure_reason: "MISSING_EMAIL" } }],
+     } as unknown as RunReport;
+     const path = join(mkdtempSync(join(tmpdir(), "leads-")), "faculty.xlsx");
+-    expect(await writeLeadsXlsx(report, path)).toBe(2);
++    expect(await writeLeadsXlsx(report, path)).toEqual({ added: 2, total: 2 });
+     const wb = new ExcelJS.Workbook(); await wb.xlsx.readFile(path);
+     const ws = wb.getWorksheet("Leads")!;
+-    expect(ws.getRow(1).values).toEqual([undefined, "Subject", "Name", "Title", "University", "College / School", "College source", "Location", "Email", "LinkedIn", "Email check"]);
++    expect(ws.getRow(1).values).toEqual([undefined, "Subject", "Name", "Title", "University", "College / School", "College source", "Location", "Email", "LinkedIn", "Email check", "Found on"]);
+     expect(ws.getRow(2).getCell(1).value).toBe("Accounting");
+     expect(ws.getRow(2).getCell(8).value).toBe("ann@osu.edu");
+     expect(ws.getRow(3).getCell(10).value).toBe("no email found");
+   });
++
++  it("adds to the file that is there: keeps old people, adds only new ones", async () => {
++    const lead = (n: string, url = `https://www.linkedin.com/in/${n}`) => ({ lead_id: n, first_name: n, last_name: "Doe", title: "Professor of Accounting", company_name: "Miami University", location: "Oxford, OH", linkedin_url: url, source: "gemini_xray" as const, subject: "Accounting", email: `${n}@miamioh.edu` });
++    const path = join(mkdtempSync(join(tmpdir(), "leads-")), "all.xlsx");
++    await writeLeadsXlsx({ passed: [lead("ann")], quarantined: [] } as unknown as RunReport, path);
++    const r = await writeLeadsXlsx({ passed: [lead("ann", "https://linkedin.com/in/ANN/?x=1"), lead("cal")], quarantined: [] } as unknown as RunReport, path);
++    expect(r).toEqual({ added: 1, total: 2 });
++    const rows = await readLeadRows(path);
++    expect(rows.map((x) => x.name)).toEqual(["ann Doe", "cal Doe"]);
++    expect(rows[0]!.college).toBe("Farmer School of Business");
++  });
++
++  it("merge-xlsx puts old lists (also without College columns, or CSV) into one", async () => {
++    const dir = mkdtempSync(join(tmpdir(), "merge-"));
++    const old = new ExcelJS.Workbook(); const ws = old.addWorksheet("Leads");
++    ws.addRow(["Subject", "Name", "Title", "University", "Email", "LinkedIn"]);
++    ws.addRow(["Accounting", "Ann Doe", "Professor of Accounting", "Kent State University", "ann@kent.edu", "https://www.linkedin.com/in/ann"]);
++    await old.xlsx.writeFile(join(dir, "faculty-2.xlsx"));
++    writeFileSync(join(dir, "faculty.csv"), "Subject,Name,Title,University,Email,LinkedIn\nAccounting,Ann Doe,Professor,Kent State University,ann@kent.edu,https://www.linkedin.com/in/ann/\nERP,Ben Roe,Professor,Ohio University,ben@ohio.edu,https://www.linkedin.com/in/ben\n");
++    const out = join(dir, "faculty-all.xlsx");
++    expect(await mergeLeadFiles(out, [join(dir, "faculty-2.xlsx"), join(dir, "faculty.csv")])).toEqual({ added: 2, total: 2 });
++    const rows = await readLeadRows(out);
++    expect(rows.find((x) => x.name === "Ann Doe")!.college).toBe("Ambassador Crawford College of Business and Entrepreneurship");
++    expect(await mergeLeadFiles(out, [join(dir, "faculty.csv")])).toEqual({ added: 0, total: 2 });
++  });
+ });

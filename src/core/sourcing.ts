@@ -12,6 +12,12 @@ export interface SourceOptions {
   limit: number;
   /** A CSV/XLSX path. When given, it is used regardless of the campaign's sourcing_provider. */
   csvPath?: string;
+  /** gemini_xray only: one search per subject (the campaign's Keywords) and state; each lead records its subject. */
+  bySubject?: boolean;
+  /** gemini_xray only: LinkedIn profile URLs found by earlier runs; they are skipped before the email lookup. */
+  seenBefore?: Set<string>;
+  /** gemini_xray only: searches done by earlier runs and the next page to read (-1 = no more). Updated in place. */
+  queryLog?: Map<string, number>;
 }
 
 export interface SourceDeps {
@@ -34,7 +40,7 @@ export async function sourceLeads(cfg: CampaignConfig, opts: SourceOptions, deps
     case "csv_import":
       throw new Error("csv_import campaign has no csv_path. Pass --csv <file> or add csv_path to the campaign.");
     case "gemini_xray":
-      return sourceFromSearch(cfg, opts.limit, deps.search ?? getSearch(), deps.emailFinder ?? getEmailFinder());
+      return sourceFromSearch(cfg, opts.limit, deps.search ?? getSearch(), deps.emailFinder ?? getEmailFinder(), { bySubject: opts.bySubject, seenBefore: opts.seenBefore, queryLog: opts.queryLog });
     case "apify_or_apollo":
       throw new Error("apify_or_apollo is planned for Phase 8. Use --csv or gemini_xray for now.");
     case "job_search":

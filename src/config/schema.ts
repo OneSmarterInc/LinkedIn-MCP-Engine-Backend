@@ -53,6 +53,8 @@ export const LeadRecord = z.object({
    */
   email_source: z.enum(["csv", "search", "apollo", "seamless", "pattern"]).optional(),
   source: SourcingProvider,
+  /** Set when the lead was found by a subject search (verify --by-subject): the subject searched for. */
+  subject: z.string().optional(),
   /** Set for leads made from a job post: the role the company is hiring for. The draft names it. */
   hiring_for: z.object({
     role: z.string(),

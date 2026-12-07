@@ -1,5 +1,7 @@
 ﻿
 import "dotenv/config";
+import { addSeenFromFiles, loadMemory, saveSeen } from "./core/seen-profiles.js";
+import { addCollegeToFile, writeLeadsXlsx } from "./core/leads-xlsx.js";
 import { Command, Option } from "commander";
 import { defaultSheetsGateway, loadCampaign } from "./config/load.js";
 import { fileCampaignStore, sheetCampaignStore, type CampaignSummary } from "./config/store.js";
@@ -179,6 +181,17 @@ program
   });
 
 program
+  .command("add-college")
+  .description("Add College / School to Excel lists made before (writes <name>-college.xlsx next to each)")
+  .argument("<files...>", "Excel files with University and Title columns")
+  .action(async (files: string[]) => {
+    for (const f of files) {
+      const r = await addCollegeToFile(f);
+      console.log(`${r.out}: ${r.rows} people, college found for ${r.found}.`);
+    }
+  });
+
+program
   .command("verify")
   .description("Source leads (CSV or search) and run them through all 5 gates")
   .requiredOption("-c, --campaign <ref>", "campaign JSON path, or the Name of a row in the Sheet's Campaigns tab")
@@ -189,6 +202,10 @@ program
   .option("-l, --limit <n>", "max leads to source", "50")
   .option("-o, --out <dir>", "folder for the JSON report", "out")
   .option("--skip-optout-sync", "do not read opt-outs from the Google Sheet first", false)
+  .option("--by-subject", "search each Keyword (subject) in each state, and record the subject on every lead", false)
+  .option("--xlsx <file>", "also write the people found to this Excel file (Subject, Name, Title, University, Email ...)")
+  .option("--include-seen", "do not skip people an earlier verify of this campaign already found", false)
+  .option("--seen-from <files...>", "Excel or CSV lists made earlier (with a LinkedIn column): those people are skipped too")
   .action(
     async (o: {
       campaign: string;
@@ -196,6 +213,10 @@ program
       limit: string;
       out: string;
       skipOptoutSync: boolean;
+      bySubject: boolean;
+      xlsx?: string;
+      includeSeen: boolean;
+      seenFrom?: string[];
     }) => {
       const cfg = await loadCampaign(o.campaign);
       const ledger = openLedger();
@@ -207,10 +228,15 @@ program
         );
 
         const gates = buildAsyncGates(cfg);
+        const memory = await loadMemory(o.out, cfg.campaign_name);
+        const seen = memory.seen;
+        if (o.seenFrom?.length) console.log(`Added ${await addSeenFromFiles(seen, o.seenFrom)} people from ${o.seenFrom.join(", ")} to the skip list.`);
+        const searchedBefore = [...memory.queries.values()].filter((v) => v !== 0).length;
+        if (searchedBefore) console.log(`${memory.queries.size} searches done before: each reads its next page, ${[...memory.queries.values()].filter((v) => v < 0).length} ran out and are not repeated.`);
 
         const report = await runVerify(
           cfg,
-          { limit: Number(o.limit), csvPath: o.csv },
+          { limit: Number(o.limit), csvPath: o.csv, bySubject: o.bySubject, ...(o.includeSeen ? {} : { seenBefore: seen, queryLog: memory.queries }) },
           {
             ledger,
             gates,
@@ -224,6 +250,13 @@ program
         console.log(formatSummary(report));
         console.log("");
         console.log(`Report saved: ${path}`);
+        const remembered = await saveSeen(o.out, cfg.campaign_name, seen, report, memory.queries);
+        const skippedSeen = report.skipped.filter((s) => s.reason === "FOUND_IN_EARLIER_RUN").length;
+        console.log(`Skipped ${skippedSeen} found in earlier runs. ${remembered} people remembered for this campaign.`);
+        if (o.xlsx) {
+          const n = await writeLeadsXlsx(report, o.xlsx);
+          console.log(`Excel saved: ${o.xlsx} (${n} people)`);
+        }
       } finally {
         ledger.close();
       }

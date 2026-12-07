@@ -1,0 +1,217 @@
+diff --git a/src/config/schema.ts b/src/config/schema.ts
+index 6c7aa47..2dd98fd 100644
+--- a/src/config/schema.ts
++++ b/src/config/schema.ts
+@@ -53,6 +53,8 @@ export const LeadRecord = z.object({
+    */
+   email_source: z.enum(["csv", "search", "apollo", "seamless", "pattern"]).optional(),
+   source: SourcingProvider,
++  /** "failed" when the paid email lookup could not finish (HTTP error, no credits, timeout): try again later. */
++  email_lookup: z.enum(["failed"]).optional(),
+   /** Set when the lead was found by a subject search (verify --by-subject): the subject searched for. */
+   subject: z.string().optional(),
+   /** Set for leads made from a job post: the role the company is hiring for. The draft names it. */
+diff --git a/src/core/leads-xlsx.ts b/src/core/leads-xlsx.ts
+index 0eba967..ca5f8ae 100644
+--- a/src/core/leads-xlsx.ts
++++ b/src/core/leads-xlsx.ts
+@@ -3,7 +3,9 @@ import { mkdir, rename, rm } from "node:fs/promises";
+ import { dirname, resolve } from "node:path";
+ import ExcelJS from "exceljs";
+ import { guessCollege } from "./college.js";
++import type { LeadRecord } from "../config/schema.js";
+ import type { RunReport } from "./pipeline.js";
++import type { EmailFinder } from "./sources/email-finder.js";
+ 
+ type Row = Record<(typeof COLUMNS)[number]["key"], string>;
+ 
+@@ -100,7 +102,7 @@ export async function writeLeadsXlsx(report: RunReport, path: string): Promise<{
+   const keys = new Set(rows.map(rowKey));
+   const found = [
+     ...report.passed.map((l) => ({ l, check: "passed" })),
+-    ...report.quarantined.map((q) => ({ l: q.lead, check: q.result.failure_reason === "MISSING_EMAIL" ? "no email found" : `held back: ${q.result.failure_reason ?? "unknown"}` })),
++    ...report.quarantined.map((q) => ({ l: q.lead, check: emailCheck(q.lead, q.result.failure_reason) })),
+   ];
+   let added = 0;
+   for (const { l, check } of found) {
+@@ -118,6 +120,42 @@ export async function writeLeadsXlsx(report: RunReport, path: string): Promise<{
+   return { added, total: rows.length };
+ }
+ 
++export const LOOKUP_FAILED = "email lookup failed (run retry-emails)";
++
++function emailCheck(lead: LeadRecord, reason?: string): string {
++  if (reason === "MISSING_EMAIL") return lead.email_lookup === "failed" ? LOOKUP_FAILED : "no email found";
++  return `held back: ${reason ?? "unknown"}`;
++}
++
++/**
++ * Looks up the email again for people in the list who have none: by default only where the lookup failed,
++ * with all=true also where it found nothing. Changes the file in place. Never drafts or sends anything.
++ */
++export async function retryEmails(
++  path: string,
++  finder: EmailFinder,
++  opts: { all?: boolean; limit?: number } = {},
++): Promise<{ tried: number; found: number; failed: number }> {
++  const rows = await readLeadRows(path);
++  const todo = rows.filter((r) => !r.email && (r.check === LOOKUP_FAILED || (opts.all && r.check === "no email found")));
++  const pick = opts.limit ? todo.slice(0, opts.limit) : todo;
++  let found = 0, failed = 0;
++  for (const r of pick) {
++    const [first, ...rest] = r.name.split(/\s+/);
++    const lead = {
++      lead_id: profileKey(r.linkedin) || r.name, first_name: first ?? "", last_name: rest.join(" "), title: r.title,
++      company_name: r.org, location: r.location, source: "gemini_xray" as const,
++      ...(/^https?:\/\//.test(r.linkedin) ? { linkedin_url: r.linkedin } : {}),
++    } as LeadRecord;
++    const got = await finder.find(lead);
++    if (got.email) { r.email = got.email; r.check = "found by retry (not checked)"; found += 1; }
++    else if (got.email_lookup === "failed") { r.check = LOOKUP_FAILED; failed += 1; }
++    else r.check = "no email found";
++  }
++  await saveRows(rows, path);
++  return { tried: pick.length, found, failed };
++}
++
+ /** Puts the people of several lists made before into one list (adds to it when it exists), one row per person. */
+ export async function mergeLeadFiles(out: string, files: string[]): Promise<{ added: number; total: number }> {
+   const rows = existsSync(out) ? await readLeadRows(out) : [];
+diff --git a/src/core/sources/email-finder.ts b/src/core/sources/email-finder.ts
+index f492b24..51b3426 100644
+--- a/src/core/sources/email-finder.ts
++++ b/src/core/sources/email-finder.ts
+@@ -10,7 +10,7 @@ import { seamlessMatch, type SeamlessOptions } from "./seamless-finder.js";
+  */
+ export interface EmailFinder {
+   readonly name: string;
+-  find(lead: LeadRecord): Promise<Pick<LeadRecord, "email" | "email_source">>;
++  find(lead: LeadRecord): Promise<Pick<LeadRecord, "email" | "email_source" | "email_lookup">>;
+ }
+ 
+ /** Keeps whatever email the search returned. Leads without one fail Gate 1 with MISSING_EMAIL. */
+@@ -74,8 +74,11 @@ export function seamlessEmailFinder(opts: SeamlessFinderOptions): EmailFinder {
+     async find(lead) {
+       if (hasTrustedEmail(lead)) return { email: lead.email!, email_source: lead.email_source! };
+ 
+-      const found = await seamlessMatch(lead, opts.apiKey, opts.fetchFn, opts.poll);
++      let failed = false;
++      const found = await seamlessMatch(lead, opts.apiKey, opts.fetchFn, opts.poll, (o) => { failed = o === "error"; });
+       if (found) return { email: found, email_source: "seamless" };
++      // The lookup did not finish (no credits, HTTP error, timeout): say so, so it can be tried again later.
++      if (failed && !lead.email) return { email_lookup: "failed" };
+ 
+       // The search wrote an email but the service has none: keep it, still labelled a guess.
+       if (lead.email) return { email: lead.email, email_source: "search" };
+diff --git a/src/core/sources/seamless-finder.ts b/src/core/sources/seamless-finder.ts
+index 023c7e4..24da72b 100644
+--- a/src/core/sources/seamless-finder.ts
++++ b/src/core/sources/seamless-finder.ts
+@@ -221,13 +221,14 @@ export async function seamlessMatch(
+   apiKey: string,
+   fetchFn: typeof fetch = fetch,
+   opts: SeamlessOptions = {},
++  outcome?: (o: LookupOutcome) => void,
+ ): Promise<string | undefined> {
+   const contact: Record<string, string> = { contactName: `${lead.first_name} ${lead.last_name}`.trim() };
+   if (lead.company_domain) contact.domain = lead.company_domain;
+   else contact.companyName = lead.company_name;
+   if (lead.linkedin_url) contact.liProfileUrl = lead.linkedin_url;
+ 
+-  const found = await researchAndPoll({ contacts: [contact] }, apiKey, fetchFn, opts, { lead_id: lead.lead_id });
++  const found = await researchAndPoll({ contacts: [contact] }, apiKey, fetchFn, opts, { lead_id: lead.lead_id }, undefined, outcome);
+   if (!found) return undefined;
+   const email = pickEmail(found);
+   if (!email) logger.info({ lead_id: lead.lead_id }, "seamless: done, but no usable work email");
+diff --git a/src/core/sources/xray.ts b/src/core/sources/xray.ts
+index 3b82e45..5001b91 100644
+--- a/src/core/sources/xray.ts
++++ b/src/core/sources/xray.ts
+@@ -131,6 +131,10 @@ export async function sourceFromSearch(
+   const limitFinders = pLimit(Number(process.env.EMAIL_FINDER_CONCURRENCY ?? 5));
+   await Promise.all(leads.map((lead) => limitFinders(async () => { Object.assign(lead, await emailFinder.find(lead)); })));
+ 
++  const failedLookups = leads.filter((l) => l.email_lookup === "failed").length;
++  if (failedLookups) {
++    logger.warn({ failed: failedLookups }, `The email lookup failed for ${failedLookups} of ${leads.length} people (Seamless credits used up, wrong key, or Seamless down). They are marked "email lookup failed" in the Excel file: run retry-emails on it later.`);
++  }
+   if (failedSearches) logger.warn({ failed: failedSearches }, `${failedSearches} search(es) failed this time (timeout); they run again on the next run`);
+   return { provider: `gemini_xray/${search.name}`, leads, skipped };
+ }
+diff --git a/src/main.ts b/src/main.ts
+index 06426db..7978eca 100644
+--- a/src/main.ts
++++ b/src/main.ts
+@@ -1,7 +1,8 @@
+ ﻿
+ import "dotenv/config";
+ import { addSeenFromFiles, loadMemory, saveSeen } from "./core/seen-profiles.js";
+-import { addCollegeToFile, mergeLeadFiles, writeLeadsXlsx } from "./core/leads-xlsx.js";
++import { addCollegeToFile, mergeLeadFiles, retryEmails, writeLeadsXlsx } from "./core/leads-xlsx.js";
++import { getEmailFinder } from "./core/sources/email-finder.js";
+ import { Command, Option } from "commander";
+ import { defaultSheetsGateway, loadCampaign } from "./config/load.js";
+ import { fileCampaignStore, sheetCampaignStore, type CampaignSummary } from "./config/store.js";
+@@ -191,6 +192,20 @@ program
+     }
+   });
+ 
++program
++  .command("retry-emails")
++  .description("Look up emails again for people in an Excel list who have none (uses EMAIL_FINDER, e.g. Seamless: costs credits)")
++  .argument("<file>", "the Excel list (changed in place)")
++  .option("--all", "also people where the lookup found nothing before, not only where it failed")
++  .option("--limit <n>", "at most this many people", (v) => Number(v))
++  .action(async (file: string, o: { all?: boolean; limit?: number }) => {
++    const finder = getEmailFinder();
++    if (finder.name === "none") throw new Error("EMAIL_FINDER is none in .env: there is no email lookup to retry.");
++    const r = await retryEmails(file, finder, { all: o.all, limit: o.limit });
++    console.log(`${file}: tried ${r.tried}, emails found ${r.found}, lookup failed again ${r.failed}.`);
++    if (r.failed) console.log("Lookups still fail: check Seamless credits and SEAMLESS_API_KEY, then run this again.");
++  });
++
+ program
+   .command("merge-xlsx")
+   .description("Put the people of lists made before (.xlsx or .csv) into one Excel list, one row per person")
+diff --git a/tests/unit/by-subject.test.ts b/tests/unit/by-subject.test.ts
+index 9d35d92..ba136d0 100644
+--- a/tests/unit/by-subject.test.ts
++++ b/tests/unit/by-subject.test.ts
+@@ -4,7 +4,7 @@ import { join } from "node:path";
+ import ExcelJS from "exceljs";
+ import { describe, expect, it } from "vitest";
+ import { CampaignConfig } from "../../src/config/schema.js";
+-import { mergeLeadFiles, readLeadRows, writeLeadsXlsx } from "../../src/core/leads-xlsx.js";
++import { LOOKUP_FAILED, mergeLeadFiles, readLeadRows, retryEmails, writeLeadsXlsx } from "../../src/core/leads-xlsx.js";
+ import type { RunReport } from "../../src/core/pipeline.js";
+ import { noEmailFinder } from "../../src/core/sources/email-finder.js";
+ import { buildSubjectQueries, sourceFromSearch } from "../../src/core/sources/xray.js";
+@@ -103,6 +103,28 @@ describe("lead list Excel", () => {
+     expect(rows[0]!.college).toBe("Farmer School of Business");
+   });
+ 
++  it("marks a failed lookup, and retry-emails fills it in later", async () => {
++    const { seamlessEmailFinder } = await import("../../src/core/sources/email-finder.js");
++    const down = seamlessEmailFinder({ apiKey: "k", guessPattern: false, fetchFn: (async () => new Response("no credits", { status: 402 })) as typeof fetch, poll: { pollMs: 0 } });
++    const lead = (n: string) => ({ lead_id: n, first_name: n, last_name: "Doe", title: "Professor of Accounting", company_name: "Miami University", location: "Oxford, OH", linkedin_url: `https://www.linkedin.com/in/${n}`, source: "gemini_xray" as const, subject: "Accounting" });
++    const a = { ...lead("ann"), ...(await down.find(lead("ann") as never)) };
++    expect(a.email_lookup).toBe("failed");
++    const path = join(mkdtempSync(join(tmpdir(), "retry-")), "all.xlsx");
++    await writeLeadsXlsx({ passed: [], quarantined: [
++      { lead: a, result: { passed: false, failure_reason: "MISSING_EMAIL" } },
++      { lead: lead("bob"), result: { passed: false, failure_reason: "MISSING_EMAIL" } },
++    ] } as unknown as RunReport, path);
++    expect((await readLeadRows(path)).map((r) => r.check)).toEqual([LOOKUP_FAILED, "no email found"]);
++    const asked: string[] = [];
++    const up = { name: "fake", find: async (l: { first_name: string }) => { asked.push(l.first_name); return { email: `${l.first_name}@miamioh.edu` }; } };
++    expect(await retryEmails(path, up as never)).toEqual({ tried: 1, found: 1, failed: 0 });
++    expect(asked).toEqual(["ann"]);
++    expect(await retryEmails(path, up as never, { all: true })).toEqual({ tried: 1, found: 1, failed: 0 });
++    const rows = await readLeadRows(path);
++    expect(rows.map((r) => r.email)).toEqual(["ann@miamioh.edu", "bob@miamioh.edu"]);
++    expect(rows[0]!.college).toBe("Farmer School of Business");
++  });
++
+   it("merge-xlsx puts old lists (also without College columns, or CSV) into one", async () => {
+     const dir = mkdtempSync(join(tmpdir(), "merge-"));
+     const old = new ExcelJS.Workbook(); const ws = old.addWorksheet("Leads");

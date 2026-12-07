@@ -13,7 +13,9 @@ const SYSTEM = [
 
 export function buildXrayQuery(q: PeopleQuery): string {
   const kw = q.keywords.length ? ` (${q.keywords.map((k) => `"${k}"`).join(" OR ")})` : "";
-  return `site:linkedin.com/in/ "${q.title}" "${q.location}"${kw}`;
+  // A subject is required (AND), not one choice among the keywords: "Professor" "Ohio" "Accounting" (University OR College).
+  const subj = q.subject ? ` "${q.subject}"` : "";
+  return `site:linkedin.com/in/ "${q.title}" "${q.location}"${subj}${kw}`;
 }
 
 /** Cookieless LinkedIn X-Ray: Gemini runs a Google search and returns structured people. */
@@ -33,8 +35,11 @@ export class GeminiSearchProvider implements SearchProvider {
     const prompt = [
       `Search Google with: ${buildXrayQuery(query)}`,
       query.signal ? `Prefer companies matching this signal: ${query.signal}` : "",
-      `Return up to ${limit} people currently holding the title "${query.title}" in ${query.location}.`,
+      query.subject
+        ? `Return up to ${limit} people who currently hold a "${query.title}" title in ${query.location} and teach or work in ${query.subject}. Leave out anyone whose profile does not show ${query.subject}.`
+        : `Return up to ${limit} people currently holding the title "${query.title}" in ${query.location}.`,
       "For each person give full_name, title, company_name, company_domain, location (City, State), linkedin_url.",
+      query.exclude?.length ? `Do not return these profiles, they are already known:\n${query.exclude.join("\n")}` : "",
     ].filter(Boolean).join("\n");
 
     const result = await this.llm.generateJSON(prompt, SearchResult, { grounded: true, system: SYSTEM });

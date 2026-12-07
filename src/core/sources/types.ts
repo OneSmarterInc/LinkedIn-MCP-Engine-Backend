@@ -6,7 +6,8 @@ export type SkipReason =
   | "MISSING_NAME"
   | "MISSING_COMPANY"
   | "INVALID_LINKEDIN_URL"
-  | "DUPLICATE_PROFILE";
+  | "DUPLICATE_PROFILE"
+  | "FOUND_IN_EARLIER_RUN";
 
 /** A row the source could not turn into a lead. It never reaches the gates. */
 export interface SkippedRow {

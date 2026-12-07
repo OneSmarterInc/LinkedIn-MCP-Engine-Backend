@@ -17,6 +17,12 @@ export interface PeopleQuery {
   location: string;
   keywords: string[];
   signal?: string;
+  /** A subject the person must teach or work in (verify --by-subject). */
+  subject?: string;
+  /** Profiles already found: the search should return other people. */
+  exclude?: string[];
+  /** Result page to read (0 = first 10 results). Providers that page (serpapi) read the next page on a repeat run. */
+  page?: number;
 }
 
 /** Contract for every people-search backend (fixture today, Gemini grounded search in production). */
