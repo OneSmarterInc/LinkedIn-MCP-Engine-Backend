@@ -1,6 +1,8 @@
 import type { LeadRecord } from "../../config/schema.js";
 import { logger } from "../../lib/logger.js";
 import { apolloMatch, guessEmail } from "./apollo-finder.js";
+import { getSerpClient, NO_KEY_MESSAGE, type SerpClient } from "../../lib/serpapi/client.js";
+import { googleEmailMatch } from "./google-email-finder.js";
 import { seamlessMatch, type SeamlessOptions } from "./seamless-finder.js";
 
 /**
@@ -10,7 +12,7 @@ import { seamlessMatch, type SeamlessOptions } from "./seamless-finder.js";
  */
 export interface EmailFinder {
   readonly name: string;
-  find(lead: LeadRecord): Promise<Pick<LeadRecord, "email" | "email_source">>;
+  find(lead: LeadRecord): Promise<Pick<LeadRecord, "email" | "email_source" | "email_lookup" | "company_domain">>;
 }
 
 /** Keeps whatever email the search returned. Leads without one fail Gate 1 with MISSING_EMAIL. */
@@ -74,8 +76,11 @@ export function seamlessEmailFinder(opts: SeamlessFinderOptions): EmailFinder {
     async find(lead) {
       if (hasTrustedEmail(lead)) return { email: lead.email!, email_source: lead.email_source! };
 
-      const found = await seamlessMatch(lead, opts.apiKey, opts.fetchFn, opts.poll);
+      let failed = false;
+      const found = await seamlessMatch(lead, opts.apiKey, opts.fetchFn, opts.poll, (o) => { failed = o === "error"; });
       if (found) return { email: found, email_source: "seamless" };
+      // The lookup did not finish (no credits, HTTP error, timeout): say so, so it can be tried again later.
+      if (failed && !lead.email) return { email_lookup: "failed" };
 
       // The search wrote an email but the service has none: keep it, still labelled a guess.
       if (lead.email) return { email: lead.email, email_source: "search" };
@@ -93,12 +98,43 @@ export function seamlessEmailFinder(opts: SeamlessFinderOptions): EmailFinder {
 }
 
 /**
+ * Google first (one SerpApi search per person, reads the email from public faculty pages), then the backup
+ * (Seamless) for people Google did not find. When the month's SerpApi searches are used up, the rest of the run
+ * goes straight to the backup. A Google email sets company_domain to its .edu domain, so the gates compare the
+ * email with that school.
+ */
+export function googleThenFinder(keyOrClient: string | SerpClient, backup?: EmailFinder, fetchFn?: typeof fetch): EmailFinder {
+  const serp = typeof keyOrClient === "string" ? { apiKey: keyOrClient } : { client: keyOrClient };
+  let usedUp = false;
+  return {
+    name: backup ? `google+${backup.name}` : "google",
+    async find(lead) {
+      if (hasTrustedEmail(lead)) return { email: lead.email!, email_source: lead.email_source! };
+      let googleFailed = false;
+      if (!usedUp) {
+        const g = await googleEmailMatch(lead, { ...serp, fetchFn });
+        if (g.email) return { email: g.email, email_source: "google", company_domain: g.email.split("@")[1]! };
+        if (g.outcome === "used_up") {
+          usedUp = true;
+          logger.warn("SerpApi searches for this month are used up: the rest of the emails go to the backup lookup only.");
+        }
+        googleFailed = g.outcome === "error" || g.outcome === "used_up";
+      }
+      if (backup) return backup.find(lead);
+      return googleFailed && !lead.email ? { email_lookup: "failed" } : {};
+    },
+  };
+}
+
+/**
  * EMAIL_FINDER:
  *  - none            keep the search's email (default)
  *  - apollo          Apollo people/match only
  *  - apollo_pattern  Apollo, then a first.last@domain guess (needs MAILBOX_VERIFIER=zerobounce to pass)
  *  - seamless        Seamless.AI Contact Research only
  *  - seamless_pattern Seamless, then the same first.last@domain guess
+ *  - google          Google through SerpApi only (faculty pages; needs SERPAPI_KEY)
+ *  - google_seamless Google first, Seamless for the people Google did not find
  */
 export function getEmailFinder(env: NodeJS.ProcessEnv = process.env): EmailFinder {
   const choice = (env.EMAIL_FINDER ?? "none").trim().toLowerCase();
@@ -113,5 +149,16 @@ export function getEmailFinder(env: NodeJS.ProcessEnv = process.env): EmailFinde
     if (!apiKey) throw new Error(`EMAIL_FINDER=${choice} but SEAMLESS_API_KEY is empty`);
     return seamlessEmailFinder({ apiKey, guessPattern: choice === "seamless_pattern" });
   }
-  throw new Error(`Unknown EMAIL_FINDER "${choice}". Use none, apollo, apollo_pattern, seamless, or seamless_pattern.`);
+  if (choice === "google" || choice === "google_seamless") {
+    const serp = getSerpClient(env);
+    if (!serp.keys().length) throw new Error(`EMAIL_FINDER=${choice}: ${NO_KEY_MESSAGE}`);
+    let backup: EmailFinder | undefined;
+    if (choice === "google_seamless") {
+      const apiKey = env.SEAMLESS_API_KEY?.trim();
+      if (!apiKey) throw new Error(`EMAIL_FINDER=${choice} but SEAMLESS_API_KEY is empty`);
+      backup = seamlessEmailFinder({ apiKey, guessPattern: false });
+    }
+    return googleThenFinder(serp, backup);
+  }
+  throw new Error(`Unknown EMAIL_FINDER "${choice}". Use none, apollo, apollo_pattern, seamless, seamless_pattern, google, or google_seamless.`);
 }

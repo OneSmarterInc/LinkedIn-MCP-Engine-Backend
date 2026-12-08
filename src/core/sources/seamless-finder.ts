@@ -221,13 +221,14 @@ export async function seamlessMatch(
   apiKey: string,
   fetchFn: typeof fetch = fetch,
   opts: SeamlessOptions = {},
+  outcome?: (o: LookupOutcome) => void,
 ): Promise<string | undefined> {
   const contact: Record<string, string> = { contactName: `${lead.first_name} ${lead.last_name}`.trim() };
   if (lead.company_domain) contact.domain = lead.company_domain;
   else contact.companyName = lead.company_name;
   if (lead.linkedin_url) contact.liProfileUrl = lead.linkedin_url;
 
-  const found = await researchAndPoll({ contacts: [contact] }, apiKey, fetchFn, opts, { lead_id: lead.lead_id });
+  const found = await researchAndPoll({ contacts: [contact] }, apiKey, fetchFn, opts, { lead_id: lead.lead_id }, undefined, outcome);
   if (!found) return undefined;
   const email = pickEmail(found);
   if (!email) logger.info({ lead_id: lead.lead_id }, "seamless: done, but no usable work email");

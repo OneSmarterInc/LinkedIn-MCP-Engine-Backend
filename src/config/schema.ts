@@ -51,8 +51,10 @@ export const LeadRecord = z.object({
    * Where the email came from. "pattern" means it was guessed (first.last@domain) and is
    * unproven: Gate 5 rejects it unless a real mailbox check (ZeroBounce) confirms it.
    */
-  email_source: z.enum(["csv", "search", "apollo", "seamless", "pattern"]).optional(),
+  email_source: z.enum(["csv", "search", "apollo", "seamless", "pattern", "google"]).optional(),
   source: SourcingProvider,
+  /** "failed" when the paid email lookup could not finish (HTTP error, no credits, timeout): try again later. */
+  email_lookup: z.enum(["failed"]).optional(),
   /** Set when the lead was found by a subject search (verify --by-subject): the subject searched for. */
   subject: z.string().optional(),
   /** Set for leads made from a job post: the role the company is hiring for. The draft names it. */

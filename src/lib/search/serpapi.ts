@@ -1,4 +1,5 @@
 import { logger } from "../logger.js";
+import { SerpApiKeysUsedUpError, singleKeyClient, type FetchLike, type SerpClient } from "../serpapi/client.js";
 import { buildXrayQuery } from "./gemini.js";
 import type { PeopleQuery, PersonHit, SearchProvider } from "./provider.js";
 
@@ -9,10 +10,9 @@ import type { PeopleQuery, PersonHit, SearchProvider } from "./provider.js";
  *
  * Free plan: 250 searches a month (serpapi.com). One search = one subject in one state, one page.
  */
-export type FetchLike = (url: string, init: { signal: AbortSignal; headers: Record<string, string> }) =>
-  Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
+export type { FetchLike };
 
-interface Organic { title?: string; link?: string; snippet?: string; rich_snippet?: unknown }
+export interface Organic { title?: string; link?: string; snippet?: string; rich_snippet?: unknown }
 
 export class SerpApiSetupError extends Error { override name = "SerpApiSetupError"; }
 
@@ -39,16 +39,24 @@ export function orgFromSnippet(snippet = ""): string {
 
 export class SerpApiSearchProvider implements SearchProvider {
   readonly name = "serpapi";
-  constructor(private readonly apiKey: string, private readonly fetchFn: FetchLike = fetch as unknown as FetchLike, private readonly baseUrl = "https://serpapi.com") {
-    if (!apiKey.trim()) throw new SerpApiSetupError("SEARCH_PROVIDER=serpapi but SERPAPI_KEY is empty (free key at serpapi.com/manage-api-key).");
+  private readonly client: SerpClient;
+
+  /** A key (tests, one-off use) or the shared multi-key client (getSerpClient). */
+  constructor(keyOrClient: string | SerpClient, fetchFn?: FetchLike) {
+    if (typeof keyOrClient === "string") {
+      if (!keyOrClient.trim()) throw new SerpApiSetupError("SEARCH_PROVIDER=serpapi but SERPAPI_KEY is empty (free key at serpapi.com/manage-api-key).");
+      this.client = singleKeyClient(keyOrClient, fetchFn);
+    } else {
+      this.client = keyOrClient;
+    }
   }
 
-  /** One retry after a timeout or a dropped connection; SerpApi sometimes answers slowly. */
+  /** One retry after a timeout or a dropped connection; SerpApi sometimes answers slowly. Key problems are not retried. */
   async findPeople(query: PeopleQuery, limit: number): Promise<PersonHit[]> {
     try {
       return await this.once(query, limit);
     } catch (err) {
-      if (err instanceof SerpApiSetupError) throw err;
+      if (err instanceof SerpApiSetupError || err instanceof SerpApiKeysUsedUpError) throw err;
       logger.warn({ err: (err as Error).message, location: query.location, subject: query.subject }, "serpapi search failed, trying once more");
       return await this.once(query, limit);
     }
@@ -56,30 +64,25 @@ export class SerpApiSearchProvider implements SearchProvider {
 
   private async once(query: PeopleQuery, limit: number): Promise<PersonHit[]> {
     const q = buildXrayQuery(query);
-    const params = new URLSearchParams({ engine: "google", q, num: String(Math.min(10, Math.max(1, limit))), start: String((query.page ?? 0) * 10), hl: "en", gl: "us", api_key: this.apiKey });
-    const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(), Number(process.env.SERPAPI_TIMEOUT_MS ?? 60_000));
-    try {
-      const res = await this.fetchFn(`${this.baseUrl}/search.json?${params}`, { signal: ctl.signal, headers: { accept: "application/json" } });
-      const body = (await res.json()) as { organic_results?: Organic[]; error?: string };
-      if (res.status === 401 || /invalid api key/i.test(body.error ?? "")) throw new SerpApiSetupError("SerpApi rejected SERPAPI_KEY.");
-      if (!res.ok || body.error) {
-        if (/run out of searches|plan|limit/i.test(body.error ?? "")) throw new SerpApiSetupError(`SerpApi: ${body.error} (searches for this month are used up).`);
-        if (/hasn't returned any results/i.test(body.error ?? "")) return [];
-        logger.warn({ status: res.status, err: body.error }, "serpapi search failed");
-        return [];
-      }
-      const hits: PersonHit[] = [];
-      for (const r of body.organic_results ?? []) {
-        if (!r.link || !/linkedin\.com\/in\//i.test(r.link)) continue;
-        const p = parseResultTitle(r.title ?? "");
-        const org = p.org || orgFromSnippet(r.snippet);
-        if (!p.name) continue;
-        hits.push({ full_name: p.name, title: p.title || (/professor|lecturer|instructor/i.exec(r.snippet ?? "") ? query.title : ""), company_name: org, location: query.location, linkedin_url: r.link });
-      }
-      return hits;
-    } finally {
-      clearTimeout(timer);
+    const { ok, status, body } = await this.client.search({ engine: "google", q, num: String(Math.min(10, Math.max(1, limit))), start: String((query.page ?? 0) * 10), hl: "en", gl: "us" });
+    if (!ok) {
+      if (/hasn't returned any results/i.test(body.error ?? "")) return [];
+      logger.warn({ status, err: body.error }, "serpapi search failed");
+      return [];
     }
+    return hitsFromResults((body.organic_results ?? []) as Organic[], query);
   }
+}
+
+/** LinkedIn profiles in Google results. */
+export function hitsFromResults(results: Organic[], query: Pick<PeopleQuery, "title" | "location">): PersonHit[] {
+  const hits: PersonHit[] = [];
+  for (const r of results) {
+    if (!r.link || !/linkedin\.com\/in\//i.test(r.link)) continue;
+    const p = parseResultTitle(r.title ?? "");
+    const org = p.org || orgFromSnippet(r.snippet);
+    if (!p.name) continue;
+    hits.push({ full_name: p.name, title: p.title || (/professor|lecturer|instructor/i.exec(r.snippet ?? "") ? query.title : ""), company_name: org, location: query.location, linkedin_url: r.link });
+  }
+  return hits;
 }

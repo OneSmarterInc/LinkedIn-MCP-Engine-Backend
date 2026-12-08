@@ -9,12 +9,15 @@
  * (default 1) caps pages per term. When the quota is used up SerpApi answers with an error, which is reported
  * as a board error so the run keeps the other boards' jobs.
  */
+import { SerpApiKeysUsedUpError, type SerpClient } from "../../lib/serpapi/client.js";
 import { logger } from "../../lib/logger.js";
 import type { JobSpyRow } from "./jobspy.js";
 import { dateFromRecency, withinHours } from "./dates.js";
 
 export interface GoogleJobsOptions {
   apiKey: string;
+  /** The shared multi-key client (keys from .env and the portal). When set, apiKey is not used. */
+  client?: SerpClient;
   location: string;
   hoursOld: number;
   timeoutMs: number;
@@ -101,6 +104,7 @@ const QUOTA = /run out of searches|exceeded|quota|rate limit/i;
 export async function searchGoogleJobs(
   term: string, resultsWanted: number, opts: GoogleJobsOptions, fetchFn: FetchLike = fetch as unknown as FetchLike, now = new Date(),
 ): Promise<{ rows: JobSpyRow[]; error?: string; searches: number }> {
+  if (opts.client) return searchWithClient(term, resultsWanted, opts, opts.client, now);
   if (!opts.apiKey?.trim()) throw new GoogleJobsSetupError("SERPAPI_KEY is not set in .env (free key at serpapi.com/manage-api-key), so google_jobs cannot run.");
   const base = (opts.baseUrl ?? "https://serpapi.com").replace(/\/$/, "");
   const maxPages = Math.max(1, opts.maxPages ?? 1);
@@ -133,6 +137,36 @@ export async function searchGoogleJobs(
     const fresh = pageRows.filter((r) => withinHours(r.date_posted || undefined, opts.hoursOld, now));
     logger.info({ term, page, posts: pageRows.length, fresh: fresh.length }, "google jobs page");
     rows.push(...fresh);
+    token = json.serpapi_pagination?.next_page_token;
+    if (!token || pageRows.length === 0) break;
+  }
+  const seen = new Set<string>();
+  return { rows: rows.filter((r) => { const k = r.job_url!; if (seen.has(k)) return false; seen.add(k); return true; }).slice(0, resultsWanted), searches };
+}
+
+/** Same search through the multi-key client: a used-up key is replaced by the next one; no key left = error text. */
+async function searchWithClient(
+  term: string, resultsWanted: number, opts: GoogleJobsOptions, client: SerpClient, now: Date,
+): Promise<{ rows: JobSpyRow[]; error?: string; searches: number }> {
+  const rows: JobSpyRow[] = [];
+  let token: string | undefined;
+  let searches = 0;
+  for (let page = 1; page <= Math.max(1, opts.maxPages ?? 1) && rows.length < resultsWanted; page++) {
+    const params: Record<string, string> = { engine: "google_jobs", q: term, location: opts.location, hl: "en", gl: "us", chips: dateChip(opts.hoursOld) };
+    if (token) params.next_page_token = token;
+    let json: SerpResponse;
+    try {
+      searches++;
+      const r = await client.search(params, { timeoutMs: opts.timeoutMs });
+      json = r.body as SerpResponse;
+      if (!r.ok) return { rows: rows.slice(0, resultsWanted), searches, error: `SerpApi: ${json.error ?? `HTTP ${r.status}`}` };
+    } catch (err) {
+      if (err instanceof SerpApiKeysUsedUpError) return { rows: rows.slice(0, resultsWanted), searches, error: err.message };
+      const why = (err as Error).name === "AbortError" ? `no answer within ${Math.round(opts.timeoutMs / 1000)} s` : (err as Error).message;
+      return { rows: rows.slice(0, resultsWanted), searches, error: `SerpApi: ${why}` };
+    }
+    const pageRows = rowsFromSerp(json, now, opts.preferLink);
+    rows.push(...pageRows.filter((r) => withinHours(r.date_posted || undefined, opts.hoursOld, now)));
     token = json.serpapi_pagination?.next_page_token;
     if (!token || pageRows.length === 0) break;
   }

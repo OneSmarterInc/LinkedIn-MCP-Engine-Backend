@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 
 import { logger } from "../../lib/logger.js";
 import type { JobHit } from "./job-search.js";
+import { getSerpClient } from "../../lib/serpapi/client.js";
 import { searchGoogleJobs as defaultSearchGoogleJobs, GoogleJobsSetupError } from "./google-jobs.js";
 import { searchApifyMonster as defaultSearchApifyMonster, ApifyMonsterSetupError, DEFAULT_MONSTER_ACTOR } from "./apify-monster.js";
 
@@ -179,9 +180,12 @@ export async function runJobSpy(
   const searchApifyMonster = readers.searchApifyMonster ?? defaultSearchApifyMonster;
   const env = process.env;
   const spySites = opts.sites.filter((s) => !isGoogleJobs(s) && !isApifyMonster(s));
+  // Keys from .env and the portal, switched when one is used up. Tests that pass their own reader skip this.
+  const serpKeys = !readers.searchGoogleJobs && opts.sites.some(isGoogleJobs) ? multiKeyClient() : undefined;
   const gjobs = opts.sites.some(isGoogleJobs)
     ? searchGoogleJobs(term, resultsWanted, {
         apiKey: env.SERPAPI_KEY?.trim() ?? "", location: opts.location, hoursOld: opts.hoursOld,
+        ...(serpKeys ? { client: serpKeys } : {}),
         timeoutMs: Math.min(opts.timeoutMs, Number(env.GOOGLE_JOBS_TIMEOUT_MS) || 30_000), maxPages: Number(env.GOOGLE_JOBS_PAGES) || 1,
         ...(env.GOOGLE_JOBS_PREFER_LINK?.trim() ? { preferLink: env.GOOGLE_JOBS_PREFER_LINK.trim() } : {}),
       })
@@ -242,4 +246,10 @@ async function runJobSpyScript(term: string, resultsWanted: number, opts: JobSpy
   for (const [site, err] of Object.entries(boardErrors)) logger.warn({ site, term, err }, "jobspy board error");
   const hits = (parsed.jobs ?? []).map(rowToHit).filter((h): h is JobHit => Boolean(h));
   return { hits, boardErrors };
+}
+
+/** The shared SerpApi client when it has keys; undefined keeps the old single-key path (and its setup message). */
+function multiKeyClient() {
+  const c = getSerpClient();
+  return c.keys().length ? c : undefined;
 }

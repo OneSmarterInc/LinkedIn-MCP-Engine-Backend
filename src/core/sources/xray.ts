@@ -131,6 +131,10 @@ export async function sourceFromSearch(
   const limitFinders = pLimit(Number(process.env.EMAIL_FINDER_CONCURRENCY ?? 5));
   await Promise.all(leads.map((lead) => limitFinders(async () => { Object.assign(lead, await emailFinder.find(lead)); })));
 
+  const failedLookups = leads.filter((l) => l.email_lookup === "failed").length;
+  if (failedLookups) {
+    logger.warn({ failed: failedLookups }, `The email lookup failed for ${failedLookups} of ${leads.length} people (Seamless credits used up, wrong key, or Seamless down). They are marked "email lookup failed" in the Excel file: run retry-emails on it later.`);
+  }
   if (failedSearches) logger.warn({ failed: failedSearches }, `${failedSearches} search(es) failed this time (timeout); they run again on the next run`);
   return { provider: `gemini_xray/${search.name}`, leads, skipped };
 }

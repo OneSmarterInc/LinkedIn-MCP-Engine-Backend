@@ -93,7 +93,11 @@ export function splitUniversity(text: string): { university: string; college: st
   // "Ohio State University's Fisher College of Business" -> "Ohio State University Fisher College of Business"
   const u = text.trim().replace(/\b(Universit(?:y|é)|Institute|College)['’]s\s+/g, "$1 ");
   const known = Object.keys(schools()).sort((a, b) => b.length - a.length).find((k) => u.toLowerCase().startsWith(`${k} `));
-  if (known) return { university: u.slice(0, known.length), college: u.slice(known.length).trim() };
+  if (known) {
+    // "Kent State University at Kent" is a campus, not a college: only a College / School part counts.
+    const rest = u.slice(known.length).trim().replace(/^[-–,]\s*/, "");
+    return { university: u.slice(0, known.length), college: /^(?:at|and|in|of)\b/i.test(rest) || !/\b(?:College|School|Business)\b/.test(rest) ? "" : rest };
+  }
   const m = /^(.*?\bUniversity(?: of [A-Z][\w.&']*)?)\s+(.*\b(?:College|School)\b.*)$/.exec(u);
   if (m && !/^of\b/.test(m[2]!)) return { university: m[1]!.trim(), college: m[2]!.trim() };
   return { university: u, college: "" };

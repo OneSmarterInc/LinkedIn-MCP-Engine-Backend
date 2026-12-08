@@ -3,7 +3,8 @@ import { geminiOptions } from "../llm/index.js";
 import type { LLMProvider } from "../llm/provider.js";
 import { FixtureSearchProvider } from "./fixture.js";
 import { GeminiSearchProvider } from "./gemini.js";
-import { SerpApiSearchProvider } from "./serpapi.js";
+import { SerpApiSearchProvider, SerpApiSetupError } from "./serpapi.js";
+import { getSerpClient, NO_KEY_MESSAGE } from "../serpapi/client.js";
 import type { SearchProvider } from "./provider.js";
 
 export type { SearchProvider, PeopleQuery } from "./provider.js";
@@ -22,6 +23,10 @@ export function getSearch(env: NodeJS.ProcessEnv = process.env, llm?: LLMProvide
     if (!env.GEMINI_API_KEY) throw new Error("SEARCH_PROVIDER=gemini but GEMINI_API_KEY is empty");
     return new GeminiSearchProvider(new GeminiProvider(geminiOptions(env, env.GEMINI_API_KEY)));
   }
-  if (choice === "serpapi") return new SerpApiSearchProvider(env.SERPAPI_KEY?.trim() ?? "");
+  if (choice === "serpapi") {
+    const client = getSerpClient(env);
+    if (!client.keys().length) throw new SerpApiSetupError(`SEARCH_PROVIDER=serpapi: ${NO_KEY_MESSAGE}`);
+    return new SerpApiSearchProvider(client);
+  }
   throw new Error(`Unknown SEARCH_PROVIDER "${choice}". Use "fixture", "gemini" or "serpapi".`);
 }

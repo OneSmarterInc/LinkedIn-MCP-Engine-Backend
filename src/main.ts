@@ -1,7 +1,9 @@
 ﻿
 import "dotenv/config";
 import { addSeenFromFiles, loadMemory, saveSeen } from "./core/seen-profiles.js";
-import { addCollegeToFile, writeLeadsXlsx } from "./core/leads-xlsx.js";
+import { addCollegeToFile, mergeLeadFiles, retryEmails, writeLeadsXlsx } from "./core/leads-xlsx.js";
+import { getEmailFinder } from "./core/sources/email-finder.js";
+import { registerDirectoryCommands } from "./cli/directory-commands.js";
 import { Command, Option } from "commander";
 import { defaultSheetsGateway, loadCampaign } from "./config/load.js";
 import { fileCampaignStore, sheetCampaignStore, type CampaignSummary } from "./config/store.js";
@@ -192,6 +194,30 @@ program
   });
 
 program
+  .command("retry-emails")
+  .description("Look up emails again for people in an Excel list who have none (uses EMAIL_FINDER, e.g. Seamless: costs credits)")
+  .argument("<file>", "the Excel list (changed in place)")
+  .option("--all", "also people where the lookup found nothing before, not only where it failed")
+  .option("--limit <n>", "at most this many people", (v) => Number(v))
+  .action(async (file: string, o: { all?: boolean; limit?: number }) => {
+    const finder = getEmailFinder();
+    if (finder.name === "none") throw new Error("EMAIL_FINDER is none in .env: there is no email lookup to retry.");
+    const r = await retryEmails(file, finder, { all: o.all, limit: o.limit });
+    console.log(`${file}: tried ${r.tried}, emails found ${r.found}, lookup failed again ${r.failed}.`);
+    if (r.failed) console.log("Lookups still fail: check Seamless credits and SEAMLESS_API_KEY, then run this again.");
+  });
+
+program
+  .command("merge-xlsx")
+  .description("Put the people of lists made before (.xlsx or .csv) into one Excel list, one row per person")
+  .argument("<out>", "the one list (added to when it exists)")
+  .argument("<files...>", "the lists to copy people from")
+  .action(async (out: string, files: string[]) => {
+    const r = await mergeLeadFiles(out, files);
+    console.log(`${out}: ${r.added} people added, ${r.total} in the file now.`);
+  });
+
+program
   .command("verify")
   .description("Source leads (CSV or search) and run them through all 5 gates")
   .requiredOption("-c, --campaign <ref>", "campaign JSON path, or the Name of a row in the Sheet's Campaigns tab")
@@ -203,7 +229,7 @@ program
   .option("-o, --out <dir>", "folder for the JSON report", "out")
   .option("--skip-optout-sync", "do not read opt-outs from the Google Sheet first", false)
   .option("--by-subject", "search each Keyword (subject) in each state, and record the subject on every lead", false)
-  .option("--xlsx <file>", "also write the people found to this Excel file (Subject, Name, Title, University, Email ...)")
+  .option("--xlsx <file>", "add the people found to this Excel file (made when missing; people already in it are not added again)")
   .option("--include-seen", "do not skip people an earlier verify of this campaign already found", false)
   .option("--seen-from <files...>", "Excel or CSV lists made earlier (with a LinkedIn column): those people are skipped too")
   .action(
@@ -250,13 +276,15 @@ program
         console.log(formatSummary(report));
         console.log("");
         console.log(`Report saved: ${path}`);
+        if (o.xlsx) {
+          // The Excel file is written before the people are remembered: if it cannot be written (open in Excel),
+          // nobody is marked as found, and the next run finds them again.
+          const x = await writeLeadsXlsx(report, o.xlsx);
+          console.log(`Excel saved: ${o.xlsx} (${x.added} new people added, ${x.total} in the file now)`);
+        }
         const remembered = await saveSeen(o.out, cfg.campaign_name, seen, report, memory.queries);
         const skippedSeen = report.skipped.filter((s) => s.reason === "FOUND_IN_EARLIER_RUN").length;
         console.log(`Skipped ${skippedSeen} found in earlier runs. ${remembered} people remembered for this campaign.`);
-        if (o.xlsx) {
-          const n = await writeLeadsXlsx(report, o.xlsx);
-          console.log(`Excel saved: ${o.xlsx} (${n} people)`);
-        }
       } finally {
         ledger.close();
       }
@@ -464,6 +492,8 @@ program
       ledger.close();
     }
   });
+
+registerDirectoryCommands(program);
 
 program.parseAsync().catch((err: Error) => {
   console.error(`Error: ${err.message}`);

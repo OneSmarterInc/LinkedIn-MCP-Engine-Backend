@@ -152,7 +152,7 @@ export function registerAuth(app: FastifyInstance, o: AuthOptions): { audit: (re
     if (!a.session || a.session.stage !== "full") return reply.code(401).send({ error: "Sign in required." });
     // Cross-site forms cannot set custom headers; the console always sends this one on changes.
     if (req.method !== "GET" && req.method !== "HEAD" && !req.headers["x-requested-with"]) return reply.code(403).send({ error: "Missing request header." });
-    if (url.startsWith("/api/users") || url.startsWith("/api/audit")) {
+    if (url.startsWith("/api/users") || url.startsWith("/api/audit") || url.startsWith("/api/serpapi-keys")) {
       if (a.user!.role !== "admin") return reply.code(403).send({ error: "Only an administrator can do that." });
     }
   });
