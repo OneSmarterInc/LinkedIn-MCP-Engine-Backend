@@ -12,6 +12,12 @@ simulations. Nothing is drafted or sent. Everything goes into one Excel file: `o
    `npx tsx src/main.ts universities --download` writes `data/universities.csv` from the US Department of Education
    list (four-year universities that award master's degrees or higher). Edit that file to add or remove schools.
 
+## Run from the portal
+
+Open **Runs → Find leads** as an administrator. Choose all U.S. states and DC or select specific states, then start the Flexee faculty search. The portal uses the directory search and time limits below. Start again with the same coverage to continue after a limit, and use **Download Excel** for the accumulated workbook. Coverage counts track completed departments, including searches that found no leads.
+
+The portal, the directory command, and the faculty cleanup command share a file lock. Run them from the same backend directory and with the same lock configuration.
+
 ## Commands
 | What | Command | Searches |
 |---|---|---|

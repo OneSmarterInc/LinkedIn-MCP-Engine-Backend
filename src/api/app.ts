@@ -13,6 +13,7 @@ import { resolve } from "node:path";
 import { AuthStore } from "./auth/store.js";
 import { authOf, registerAuth } from "./auth/routes.js";
 import { mailSettings, smtpSender, type SendMail } from "./auth/mail.js";
+import { registerFacultySearch } from "./faculty-search.js";
 import { registerSerpKeyRoutes } from "./serpapi-keys.js";
 import type { FetchLike } from "../lib/serpapi/client.js";
 
@@ -259,5 +260,6 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   // ---- SerpApi keys (administrators) ----
   registerSerpKeyRoutes(app, { env, audit, ...(deps.serpFetch ? { fetchFn: deps.serpFetch } : {}) });
 
+  registerFacultySearch(app, env);
   return app;
 }

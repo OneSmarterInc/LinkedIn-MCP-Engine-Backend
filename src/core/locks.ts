@@ -1,4 +1,5 @@
-import { mkdir, open, readFile, unlink } from "node:fs/promises";
+import { link, mkdir, open, readFile, unlink, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { resolve } from "node:path";
 
@@ -14,13 +15,13 @@ import { logger } from "../lib/logger.js";
  * over, so nothing can block the engine forever.
  */
 
-export type LockName = "job-search" | "campaign-run";
+export type LockName = "job-search" | "campaign-run" | "faculty-search";
 
 export class LockHeldError extends Error {
   readonly statusCode = 409;
   constructor(name: LockName, holder: LockInfo) {
     const since = Math.max(0, Math.round((Date.now() - Date.parse(holder.started_at)) / 60_000));
-    super(`${name === "job-search" ? "A job search" : "A campaign run"} is already running (started ${since} min ago${holder.label ? ` by ${holder.label}` : ""}). Wait for it to finish.`);
+    super(`${name === "job-search" ? "A job search" : name === "faculty-search" ? "A faculty search" : "A campaign run"} is already running (started ${since} min ago${holder.label ? ` by ${holder.label}` : ""}). Wait for it to finish.`);
     this.name = "LockHeldError";
   }
 }
@@ -68,8 +69,19 @@ export async function acquireLock(name: LockName, opts: LockOptions = {}): Promi
 
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const fh = await open(path, "wx"); // fails with EEXIST when another process holds it
-      try { await fh.writeFile(JSON.stringify(info)); } finally { await fh.close(); }
+      if (name === "faculty-search") {
+        // Publish a complete record so a contender can always tell who owns it.
+        const temporary = path + "." + randomUUID();
+        try {
+          await writeFile(temporary, JSON.stringify(info), { flag: "wx" });
+          await link(temporary, path);
+        } finally {
+          await unlink(temporary).catch(() => {});
+        }
+      } else {
+        const fh = await open(path, "wx");
+        try { await fh.writeFile(JSON.stringify(info)); } finally { await fh.close(); }
+      }
       let released = false;
       return async () => {
         if (released) return;
@@ -81,9 +93,31 @@ export async function acquireLock(name: LockName, opts: LockOptions = {}): Promi
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
       const holder = await readLock(path);
+      if (!holder && name === "faculty-search") {
+        throw new LockHeldError(name, { pid: 0, host: "?", started_at: new Date(now()).toISOString() });
+      }
       const age = holder ? now() - Date.parse(holder.started_at) : Number.POSITIVE_INFINITY;
       const abandoned = !holder || Number.isNaN(age) || age > staleMs || !holderAlive(holder);
       if (!abandoned) throw new LockHeldError(name, holder!);
+      if (name === "faculty-search") {
+        // Serialize recovery so two contenders cannot unlink a replacement lock.
+        const recoveryPath = path + ".recovery";
+        const guard = await open(recoveryPath, "wx").catch((cause: NodeJS.ErrnoException) => {
+          if (cause.code === "EEXIST") throw new LockHeldError(name, holder!);
+          throw cause;
+        });
+        try {
+          const current = await readLock(path);
+          if (current && (current.pid !== holder!.pid || current.started_at !== holder!.started_at)) {
+            throw new LockHeldError(name, current);
+          }
+          if (current) await unlink(path);
+        } finally {
+          await guard.close();
+          await unlink(recoveryPath).catch(() => {});
+        }
+        continue;
+      }
       logger.warn({ lock: name, holder }, "taking over an abandoned lock");
       try { await unlink(path); } catch { /* another process beat us to it; the next attempt decides */ }
     }

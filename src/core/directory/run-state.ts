@@ -45,6 +45,7 @@ export interface Progress {
   started_at: string;
   updated_at: string;
   states: string[];
+  coverage?: Record<string, { total: number; completed: number }>;
   current?: string;
   departments_total: number;
   departments_done_before: number;

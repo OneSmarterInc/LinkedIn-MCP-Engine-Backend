@@ -126,7 +126,14 @@ export async function runDirectory(o: DirectoryOptions): Promise<Progress> {
   if (book.unsavedCount) await book.save();
 
   const work = unis.flatMap((u) => o.departments.map((d) => ({ u, d, key: deptKey(u.domain, d.key) })));
+  const coverage = Object.fromEntries(o.states.map((state) => [state, { total: 0, completed: 0 }]));
+  for (const { u, key } of work) {
+    const state = coverage[u.state]!;
+    state.total += 1;
+    if (memory.isDone(key)) state.completed += 1;
+  }
   const progress: Progress = {
+    coverage,
     started_at: new Date().toISOString(), updated_at: "", states: o.states, departments_total: work.length,
     departments_done_before: work.filter((w) => memory.isDone(w.key)).length, departments_done_now: 0, people_added: 0, emails_added: 0,
     searches_used: 0, pages_way: 0, linkedin_way: 0, nothing_found: 0, excel_total: book.size, pending_in_file: 0,
@@ -278,6 +285,7 @@ export async function runDirectory(o: DirectoryOptions): Promise<Progress> {
     const emails = res.rows.filter((x) => x.email).length;
     await persist(() => memory.markDone(key, { at: new Date().toISOString(), how: res.how, people: res.rows.length, emails, searches: res.searches }));
     progress.departments_done_now += 1;
+    coverage[u.state]!.completed += 1;
     progress.searches_used = reserved;
     if (res.how === "page" || res.how === "college-list") progress.pages_way += 1; else if (res.how === "linkedin") progress.linkedin_way += 1; else progress.nothing_found += 1;
     await logDepartment(paths.log, { state: u.state, university: u.name, domain: u.domain, department: d.label, how: res.how, people: res.rows.length, emails, searches: res.searches, key: res.key, note: res.note });
@@ -289,7 +297,7 @@ export async function runDirectory(o: DirectoryOptions): Promise<Progress> {
   const byUni = new Map<string, Array<{ u: University; d: Department; key: string }>>();
   for (const w of todo) byUni.set(w.u.domain, [...(byUni.get(w.u.domain) ?? []), w]);
 
-  await Promise.all([...byUni.values()].map((items) => limit(async () => {
+  const workers = await Promise.allSettled([...byUni.values()].map((items) => limit(async () => {
     let covered = false;
     for (const { u, d, key } of items) {
       if (stop) return;
@@ -320,6 +328,9 @@ export async function runDirectory(o: DirectoryOptions): Promise<Progress> {
   })));
 
   await saving;
+  for (const worker of workers) {
+    if (worker.status === "rejected") throw worker.reason;
+  }
   progress.current = undefined;
   progress.searches_used = reserved;
   const left = work.filter((w) => !memory.isDone(w.key)).length;

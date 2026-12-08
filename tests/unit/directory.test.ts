@@ -171,9 +171,9 @@ describe("directory run", () => {
   it("stops at the search limit and continues next time", async () => {
     const { opts, client } = setup({ maxSearches: 1, concurrency: 1 });
     const p = await runDirectory(opts);
-    expect(p).toMatchObject({ stopped: "search_limit", departments_done_now: 1, searches_used: 1 });
+    expect(p).toMatchObject({ stopped: "search_limit", departments_done_now: 1, searches_used: 1, coverage: { OH: { completed: 1, total: 2 } } });
     const next = await runDirectory({ ...opts, maxSearches: 10 });
-    expect(next).toMatchObject({ stopped: "done", departments_done_before: 1, departments_done_now: 1 });
+    expect(next).toMatchObject({ stopped: "done", departments_done_before: 1, departments_done_now: 1, coverage: { OH: { completed: 2, total: 2 } } });
     expect(client.queries).toHaveLength(5);
   });
 
@@ -288,5 +288,21 @@ describe("business faculty only", () => {
     const again = await LeadBook.open(xlsx, join(dir, "pending.json"));
     again.remember(nb);
     expect(again.add([r("Bo Kim", "College of Engineering", "kim@u.edu")])).toHaveLength(0);
+  });
+});
+
+describe("filling empty and old subjects", () => {
+  it("uses the title, then the current name, then 'not stated'", async () => {
+    const { correctedSubjects, NOT_STATED } = await import("../../src/core/directory/subjects.js");
+    const rows = [
+      { subject: "", title: "Associate Professor of Operations Management", org: "Ohio University", howFound: "" },
+      { subject: "", title: "Assistant Professor of Entrepreneurship", org: "Miami University", howFound: "" },
+      { subject: "", title: "Professor", org: "Cleveland State University", howFound: "" },
+      { subject: "SAP", title: "Professor", org: "U", howFound: "" },
+      { subject: "Financial Accounting", title: "Professor of Accounting", org: "U", howFound: "" },
+      { subject: "Defense Acquisition", title: "Professor", org: "U", howFound: "" },
+    ];
+    const c = correctedSubjects(rows);
+    expect(rows.map((r) => c.get(r) ?? r.subject)).toEqual(["Supply Chain Management", "Management", NOT_STATED, "Information Systems", "Accounting", "Defense Acquisition"]);
   });
 });

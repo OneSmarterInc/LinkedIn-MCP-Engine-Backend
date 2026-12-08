@@ -16,7 +16,10 @@ import { downloadUniversities, loadUniversities, parseStates, type IpedsLevel } 
 import { getSerpClient, NO_KEY_MESSAGE, type PooledSerpClient } from "../lib/serpapi/client.js";
 import { SERVICE } from "../lib/serpapi/services.js";
 
-const num = (v: string | undefined, d: number) => (v !== undefined && v.trim() !== "" && Number.isFinite(Number(v)) ? Number(v) : d);
+import { directorySettings, FACULTY_WORKBOOK } from "../core/directory/settings.js";
+import { withLock } from "../core/locks.js";
+
+const facultyLock = { label: "terminal", staleMs: Infinity };
 
 function printKeys(client: PooledSerpClient): number {
   const keys = client.keys();
@@ -44,8 +47,8 @@ export function registerDirectoryCommands(program: Command): void {
   program
     .command("faculty-clean")
     .description("Move people who are not business faculty to <file>-not-business.xlsx and correct subjects (no searches)")
-    .option("--xlsx <file>", "the Excel list", "outputfaculty/faculty-all.xlsx")
-    .action(async (o: { xlsx: string }) => {
+    .option("--xlsx <file>", "the Excel list", FACULTY_WORKBOOK)
+    .action((o: { xlsx: string }) => withLock("faculty-search", async () => {
       const book = await LeadBook.open(o.xlsx, directoryPaths().pending);
       book.remember(await readNotBusiness(o.xlsx));
       const relabelled = book.relabelAll(correctedSubjects);
@@ -54,7 +57,7 @@ export function registerDirectoryCommands(program: Command): void {
       const left = book.all;
       console.log(`Subjects corrected: ${relabelled}. Moved to ${notBusinessPath(o.xlsx)}: ${moved}.`);
       console.log(`${o.xlsx}: ${left.length} people, ${left.filter((r) => r.email).length} with email.${s.saved ? "" : ` ${s.busy}`}`);
-    });
+    }, facultyLock));
 
   program
     .command("universities")
@@ -86,7 +89,7 @@ export function registerDirectoryCommands(program: Command): void {
     .option("--departments <keys>", "only these: accounting, supply-chain, information-systems, analytics, management")
     .option("--max-searches <n>", "SerpApi searches this run may use; 0 = until the keys run out (default DIR_MAX_SEARCHES or 40)")
     .option("--max-minutes <n>", "minutes this run may take; 0 = no limit (default DIR_MAX_MINUTES or 15)")
-    .option("--xlsx <file>", "the Excel list to add to", "outputfaculty/faculty-all.xlsx")
+    .option("--xlsx <file>", "the Excel list to add to", FACULTY_WORKBOOK)
     .option("--no-linkedin", "pages only: do not use LinkedIn when a page gives too few people")
     .option("--plan", "show what is left to do and the keys, without searching")
     .action(async (o: { state: string; departments?: string; maxSearches?: string; maxMinutes?: string; xlsx: string; linkedin: boolean; plan?: boolean }) => {
@@ -117,20 +120,13 @@ export function registerDirectoryCommands(program: Command): void {
       };
       process.on("SIGINT", onSigint);
       try {
-        const p = await runDirectory({
+        const p = await withLock("faculty-search", () => runDirectory({
           states, departments, xlsxPath: o.xlsx, client,
-          maxSearches: num(o.maxSearches ?? env.DIR_MAX_SEARCHES, 40),
-          maxMinutes: num(o.maxMinutes ?? env.DIR_MAX_MINUTES, 15),
-          minEmails: num(env.DIR_MIN_EMAILS, 3),
-          pageTimeoutMs: num(env.DIR_PAGE_TIMEOUT_S, 20) * 1000,
-          maxPages: num(env.DIR_MAX_PAGES, 3),
-          candidatePages: num(env.DIR_CANDIDATE_PAGES, 3),
+          ...directorySettings(env, o),
           linkedin: o.linkedin,
-          linkedinEmails: num(env.DIR_LINKEDIN_EMAILS, 10),
-          concurrency: num(env.DIR_CONCURRENCY, 3),
           shouldStop: () => stopRequested,
           onEvent: (line) => console.log(line),
-        });
+        }), facultyLock);
         const paths = directoryPaths();
         console.log("");
         console.log(p.message);

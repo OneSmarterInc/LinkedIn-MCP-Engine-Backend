@@ -47,18 +47,35 @@ export function subjectFor(title: string, d: Department, pageUrl: string, pageTi
 /** At least this many page rows with one subject at one university, none naming a subject in the title: a college list. */
 const COLLEGE_LIST_SIZE = 35;
 
+/** Used when a person's subject cannot be told from anything we have. */
+export const NOT_STATED = "Business (subject not stated)";
+
+/** Search words used as subjects by the first runs -> the subject names used now. */
+const OLD_SUBJECTS: Record<string, string> = {
+  "financial accounting": "Accounting", "management accounting": "Accounting", "managerial accounting": "Accounting",
+  "operations management": "Supply Chain Management", "supply chain": "Supply Chain Management",
+  "enterprise systems": "Information Systems", erp: "Information Systems", sap: "Information Systems", mis: "Information Systems",
+  "data analytics": "Business Analytics", analytics: "Business Analytics", "business process management": "Management",
+};
+
 /**
- * Subjects for rows already in the file (from earlier directory runs): the title's subject when it names one;
- * otherwise, when a page gave that university and subject a large group of people, the honest "college list" label.
+ * Subjects for rows already in the file:
+ *  - empty subject: from the title, else "Business (subject not stated)";
+ *  - old search words ("Financial Accounting", "SAP"): from the title, else the current name for that subject;
+ *  - rows from directory runs: from the title, or "college list" when a page gave that university and subject a
+ *    large group of people whose titles name no subject.
  */
 export function correctedSubjects<T extends { subject: string; title: string; org: string; howFound: string }>(rows: T[]): Map<T, string> {
   const out = new Map<T, string>();
   const group = new Map<string, number>();
   for (const r of rows) if (r.howFound === "page" && !subjectFromTitle(r.title)) group.set(`${r.org}|${r.subject}`, (group.get(`${r.org}|${r.subject}`) ?? 0) + 1);
   for (const r of rows) {
-    if (r.howFound !== "page" && r.howFound !== "linkedin") continue;
     const fromTitle = subjectFromTitle(r.title);
-    const s = fromTitle ?? (r.howFound === "page" && r.subject !== COLLEGE_LIST && (group.get(`${r.org}|${r.subject}`) ?? 0) >= COLLEGE_LIST_SIZE ? COLLEGE_LIST : r.subject);
+    let s: string;
+    if (!r.subject.trim()) s = fromTitle ?? NOT_STATED;
+    else if (OLD_SUBJECTS[r.subject.trim().toLowerCase()]) s = fromTitle ?? OLD_SUBJECTS[r.subject.trim().toLowerCase()]!;
+    else if (r.howFound !== "page" && r.howFound !== "linkedin") continue;
+    else s = fromTitle ?? (r.howFound === "page" && r.subject !== COLLEGE_LIST && (group.get(`${r.org}|${r.subject}`) ?? 0) >= COLLEGE_LIST_SIZE ? COLLEGE_LIST : r.subject);
     if (s !== r.subject) out.set(r, s);
   }
   return out;
